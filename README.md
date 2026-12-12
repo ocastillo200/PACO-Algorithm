@@ -9,7 +9,7 @@ To address the challenges of High Contrast Imaging (HCI), the PACO algorithm tac
 
 By building a precise local model of the noise, PACO can perform a statistically robust hypothesis test to determine if a signal is present, leading to:
 
-- **Statistically Grounded Detection Maps**: The resulting Signal-to-Noise Ratio (SNR) map has a consistent false alarm rate across all angular separations.
+- **Statistically Grounded Detection Maps**: Under its Gaussian model, the Signal-to-Noise Ratio (SNR) map follows N(0,1) without a companion, so that one threshold would serve the whole field. On real data the width of the map departs from 1 and changes with the dataset and the separation; see *Calibration of the S/N maps* below.
 - **Unbiased Photometry**: The algorithm provides an unbiased estimate of the companion's flux without the self-subtraction issues common in other methods.
 - **Parameter-Free Detection**: It requires minimal parameter tuning; the only parameter you should worry about is the patch size. By default the patch diameter is about twice the FWHM of the PSF (the initial guess proposed by the authors), but tuning it can noticeably improve detection performance.
 
@@ -22,7 +22,7 @@ The key implemented components are:
 - **`PACO`**: An implementation of **Algorithm 1** from the paper (called full PACO where it must be told apart from the fast variant). It computes the background statistics of each pixel on demand while sweeping the candidate positions, and stores them in a cache shared by all worker processes, so each pixel's statistics are computed once and reused by every candidate whose trajectory crosses it. Candidates are swept ring by ring (constant angular radius), and the cache is emptied between rings, which keeps its memory footprint to one ring's worth of statistics.
 - **`FastPACO`**: An implementation of **Algorithm 2** from the paper (fast PACO). It precomputes per-pixel quantities on the native pixel grid and interpolates them at each candidate's rotated position, which is much faster than Algorithm 1. We recommend it for detection.
 - **Unbiased Flux Estimation**: The `estimate_flux_at` method implements **Algorithm 3** for iterative, unbiased photometric measurement of detected sources.
-- **Memory-aware batching**: every large allocation is sized from a single RAM budget, `memory_fraction` (default 0.8) of the memory available when a run starts (inside a container or a SLURM job, the headroom below its cgroup memory limit, if that is smaller). A larger field takes longer, but does not need more memory than the budget; when the cache is full, statistics are recomputed instead of stored, which costs time but never changes the result. The shared cache lives in `/dev/shm`, which containers size separately from their memory limit (Docker's default is 64 MB; raise it with `--shm-size`); the cache is shrunk to fit it.
+- **Memory-aware batching**: every large allocation is sized from a single RAM budget: `memory_limit` (GiB, including the cube, the output maps and every worker process) if given, otherwise `memory_fraction` (default 0.8) of the memory available when a run starts (inside a container or a SLURM job, the headroom below its cgroup memory limit, if that is smaller). A larger field takes longer, but does not need more memory than the budget; when the cache is full, statistics are recomputed instead of stored, which costs time but never changes the result. The shared cache lives in `/dev/shm`, which containers size separately from their memory limit (Docker's default is 64 MB; raise it with `--shm-size`); the cache is shrunk to fit it.
 - **Hardware Acceleration**:
   - **Multiprocessing**: Utilizes multiple CPU cores to parallelize calculations. The parallel path uses the `fork` start method, so it requires Linux or macOS; on other platforms, use `cpu=1`.
   - **GPU Support (optional)**: With `cupy` installed, the statistics stage can run on an NVIDIA GPU (`use_gpu=True`). This helps on small cubes but does not yet scale to large ones; the rest of the pipeline runs on the CPU.
@@ -31,11 +31,11 @@ The former class names `FullPACOv2` and `FastPACOv2` still work as deprecated al
 
 ### Differences from VIP's PACO module
 
-The patch statistics follow Flasseur et al. (2018) exactly: the sample covariance is the 1/T estimate and the shrinkage weight sums the squared diagonal of the covariance only (`tests/test_statistics.py` checks both against the paper's equations). VIP's module halves the covariance and sums over the whole matrix, which widens its S/N map by about √2, so S/N values from the two codes are not directly comparable. Statistics are taken at the nearest pixel of each rotated position (VIP truncates).
+The patch statistics follow Flasseur et al. (2018) exactly: the sample covariance is the 1/T estimate and the shrinkage weight sums the squared diagonal of the covariance only (`tests/test_statistics.py` checks both against the paper's equations). VIP's module halves the covariance, which widens its S/N map by exactly √2 (a change of scale that any calibration removes), and sums the shrinkage numerator over the whole matrix, which lowers the weight by 2/(T+1) and, on sequences with few frames per patch pixel (T/K ≈ 2.5), costs about 5% of the calibrated S/N of injected companions and 10–28% of that of the HR 8799 planets. S/N values from the two codes are therefore not directly comparable. Statistics are taken at the nearest pixel of each rotated position (VIP truncates).
 
 ### Performance
 
-On a full 1024×1024 SPHERE/IRDIS frame of HR 8799 (120 frames, 32 processes), `PACO` ran in 11 min with 2.6 GB of memory and `FastPACO` in 85 s, against 4.8 h and 135 GB for VIP's `FastPACO`; all three detect the four planets.
+On a full 1024×1024 SPHERE/IRDIS frame of HR 8799 (120 frames, 32 processes), `PACO` ran in under 10 min with 2.5 GiB of memory and `FastPACO` in 18 s, against almost 5 h and 131 GiB for VIP's `FastPACO`; all three detect the four planets.
 
 ## Installation
 
@@ -108,6 +108,25 @@ snr_map, flux_map = paco.run(cpu=8, full_output=True)
 np.save('output_snr_map.npy', snr_map)
 ```
 
+### Calibration of the S/N maps
+
+The width of a companion-free S/N map (1.4826 times its median absolute deviation) is 1 under PACO's model, but on real data it ranges from about 0.2 to 2.6 and changes with separation, so that a raw threshold of 5 means a different false-alarm rate on every dataset. `src/calibration.py` rescales a map annulus by annulus:
+
+```python
+from paco.calibration import calibrate_null, self_calibrate
+
+# Null realizations: PACO on the same cube with opposite, rolled angles
+# (frame t gets -angle[(t + m) mod T]), in which no companion adds up.
+# Use the same algorithm and settings as the map to calibrate.
+cal = calibrate_null(cube, angles, psfn, fwhm, pxscale, method="full", n_maps=8, cpu=8)
+snr_calibrated = cal.normalize(snr_map)
+
+# Self-calibration: the width of the map itself, no further run.
+snr_selfcal = self_calibrate(snr_map, fwhm).normalize(snr_map)
+```
+
+The realizations cost `n_maps` further runs, but their widths are not inflated by the sources of an annulus and can be checked: on the true angles, the calibrated map should have unit width away from the known sources. A calibrated threshold does not give a Gaussian false-alarm rate: the tails stay heavier than Gaussian. On LBT/LMIRCam sequences of thousands of short frames the check fails (averaging the frames in groups reduces the discrepancy). From the command line: `python -m src.calibration cube.fits angles.fits psf.fits --fwhm 4.0 --pixscale 0.01225 --method full --maps 8 --snr snr.fits`.
+
 ## Tests and benchmarks
 
 ```bash
@@ -115,7 +134,7 @@ pip install ".[test]"
 python -m pytest
 ```
 
-The tests check the patch statistics against the equations of Flasseur et al. (2018), that the S/N map does not depend on the number of worker processes or on the size of the shared cache, and the memory-limit detection. The scripts that produce the results of the accompanying paper are in `benchmarks/` and `challenge/` (see `benchmarks/README.md`).
+The tests check the patch statistics against the equations of Flasseur et al. (2018); that the S/N map does not depend on the number of worker processes, the traversal order or the memory limit; the null calibration; the memory limit and cgroup detection; worker deaths; and the EIDC scoring. They run on Linux and macOS with every change (`.github/workflows/tests.yml`). `requirements-server.txt` lists the exact package versions of the paper's runs. The scripts that produce the results of the accompanying paper are in `benchmarks/` and `challenge/` (see `benchmarks/README.md`).
 
 ## License and citation
 

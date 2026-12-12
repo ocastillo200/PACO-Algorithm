@@ -18,7 +18,7 @@ from vip_hci.preproc.rescaling import frame_shift
 
 from .gpu import GPU_AVAILABLE
 from .math_utils import al, bl, compute_statistics_at_pixel, wfl
-from .paco_base import PACOBase, deprecated_alias, worker_init, shm_headroom
+from .paco_base import PACOBase, deprecated_alias, pool_map, shm_headroom, worker_init
 from .utils import create_boolean_circular_mask, extract_patch_window, get_rotated_pixel_coords
 
 # ---------------------------------------------------------------------------
@@ -67,6 +67,11 @@ from .utils import create_boolean_circular_mask, extract_patch_window, get_rotat
 # ---------------------------------------------------------------------------
 _G: dict = {}
 
+# Tasks per worker in each map of a ring. Measured on 32 workers: pool.map's
+# default of 4 costs 14% against native order at 480 x 480 px, 16 costs 1%,
+# because each ring ends with a barrier that waits for the slowest chunk.
+RING_CHUNKS_PER_WORKER = 16
+
 # Share of the run's RAM budget (PACOBase.memory_fraction of available RAM)
 # given to the shared statistics cache; the sweep batches get what the
 # cache actually leaves. 0.3 reproduces the previous default split
@@ -74,6 +79,10 @@ _G: dict = {}
 CACHE_BUDGET_SHARE = 0.3
 # Share of the free /dev/shm the parallel cache may take.
 SHM_SAFETY = 0.9
+# Pixel taken for each trajectory position. np.floor reproduces the int()
+# truncation of VIP's PACO module; used only to measure its effect
+# (benchmarks/round3_experiments.py ablation).
+TRAJECTORY_ROUNDING = np.round
 
 
 def _g_get_patch(p0: Tuple[int, int]) -> np.ndarray:
@@ -85,8 +94,8 @@ def _g_get_patch(p0: Tuple[int, int]) -> np.ndarray:
 
 def _get_or_compute_stats(row_rot: int, col_rot: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
-    Look up (apatch, m, Cinv) for a background pixel, computing and caching
-    it on a miss.
+    Look up (apatch, m, Cinv) for a background pixel, computing it on a
+    miss (and, on the serial path, caching it).
 
     The key->slot index is itself a shared-memory array `slot_map` of shape
     (H, W) (int32, -1 = uncached) — NOT a Manager().dict(). Measured: even
@@ -100,16 +109,14 @@ def _get_or_compute_stats(row_rot: int, col_rot: int) -> Tuple[np.ndarray, np.nd
     (unlike the value pool, which must stay capacity-limited for large K —
     see module docstring) can safely cover the whole image at negligible
     memory cost (H*W*4 bytes, e.g. ~410 KB for a 321x321 NIRC2 frame).
-    Reading it is then a plain, lock-free shared-memory access — no IPC at
-    all on the hot (repeat-visit) path. Only claiming a new slot on a miss
-    takes the (fork-inherited, not Manager-based) lock.
+    Reading it is then a plain shared-memory access — no IPC at all on the
+    hot (repeat-visit) path; the slots are filled per ring beforehand (see
+    _prefill_ring_cache).
 
-    Falls back to a plain local dict with no locking for cpu==1
-    (`_G["lock"] is None` in that case; see PACOCalc).
+    Falls back to a plain local dict for cpu==1 (`_G["lock"] is None` in
+    that case; see PACOCalc).
     """
-    lock = _G["lock"]
-
-    if lock is None:
+    if _G["lock"] is None:
         # Serial path: no multiprocessing, no shared pool — a plain local
         # cache is simplest and correct. Bounded by the same capacity as
         # the shared pool: once full, misses are computed but not stored.
@@ -119,61 +126,44 @@ def _get_or_compute_stats(row_rot: int, col_rot: int) -> Tuple[np.ndarray, np.nd
         if cached is not None:
             return cached
         _G["miss_counter"][0] += 1
-        apatch = _g_get_patch((row_rot, col_rot))
-        m, Cinv = compute_statistics_at_pixel(apatch)
-        m_safe = m if m is not None else np.full(apatch.shape[1], np.nan)
-        Cinv_safe = Cinv if Cinv is not None else np.full(
-            (apatch.shape[1], apatch.shape[1]), np.nan)
+        stats = _compute_stats(row_rot, col_rot)
         if len(cache) < _G["capacity"]:
-            cache[key] = (apatch, m_safe, Cinv_safe)
-        return apatch, m_safe, Cinv_safe
+            cache[key] = stats
+        return stats
 
-    slot_map = _G["slot_map"]
-    slot = slot_map[row_rot, col_rot]
+    # Parallel path: the ring's statistics were written by
+    # _prefill_ring_cache before this sweep started, and the sweep only
+    # reads them. A pixel that did not fit in the cache is computed here and
+    # not stored. Workers never write the shared cache during the sweep, so
+    # a hit cannot see a slot whose contents another worker has not
+    # finished writing (lock-free reads of concurrent writes were only safe
+    # under x86 store ordering, not on ARM).
+    slot = _G["slot_map"][row_rot, col_rot]
     if slot >= 0:
         return (_G["apatch_pool"][slot], _G["m_pool"][slot], _G["cinv_pool"][slot])
-
-    # Compute OUTSIDE the lock: this is the expensive part (patch gather +
-    # covariance + shrinkage + K x K inversion) and is pure/stateless, so it
-    # is safe (and essential for parallelism) to let multiple workers do it
-    # concurrently for different misses. Holding the lock across this
-    # computation was measured to fully serialise the miss path across all
-    # workers regardless of nproc (flat ~37s at both nproc=2 and nproc=4 on
-    # a workload with ~11k unique misses) — the lock must protect only the
-    # short slot-claim + memcpy below, not the computation itself. Two
-    # workers racing on the *same* miss will occasionally both do this
-    # redundant work (resolved by the second re-check inside the lock,
-    # exactly as before) — cheap compared to serialising everyone. Both are
-    # counted in total_misses (diagnostic only, see PACOCalc's
-    # last_cache_stats) since both really did perform the expensive
-    # computation — that redundancy is real wasted work, and a fair hit-rate
-    # metric should reflect it.
     with _G["total_misses"].get_lock():
         _G["total_misses"].value += 1
-    apatch = _g_get_patch((row_rot, col_rot))
+    return _compute_stats(row_rot, col_rot)
+
+
+def _compute_stats(row: int, col: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """(apatch, m, Cinv) of one background pixel; NaN arrays where the
+    statistics are undefined."""
+    apatch = _g_get_patch((row, col))
     m, Cinv = compute_statistics_at_pixel(apatch)
     K = apatch.shape[1]
     m_safe = m if m is not None else np.full(K, np.nan)
     Cinv_safe = Cinv if Cinv is not None else np.full((K, K), np.nan)
+    return apatch, m_safe, Cinv_safe
 
-    with lock:
-        slot = slot_map[row_rot, col_rot]
-        if slot >= 0:
-            # Someone else already cached it while we were computing —
-            # discard our redundant result and use theirs.
-            return (_G["apatch_pool"][slot], _G["m_pool"][slot], _G["cinv_pool"][slot])
 
-        next_slot = _G["next_slot"]
-        cur = next_slot.value
-        if cur >= _G["capacity"]:
-            # Pool exhausted: still correct, just uncached from here on.
-            return apatch, m_safe, Cinv_safe
-        next_slot.value = cur + 1
-        _G["apatch_pool"][cur] = apatch
-        _G["m_pool"][cur] = m_safe
-        _G["cinv_pool"][cur] = Cinv_safe
-        slot_map[row_rot, col_rot] = cur
-        return apatch, m_safe, Cinv_safe
+def _prefill_worker(task: Tuple[int, int, int]) -> None:
+    """Compute one background pixel's statistics into its cache slot."""
+    slot, row, col = task
+    apatch, m, Cinv = _compute_stats(row, col)
+    _G["apatch_pool"][slot] = apatch
+    _G["m_pool"][slot] = m
+    _G["cinv_pool"][slot] = Cinv
 
 
 def _process_pixel_worker(args_tuple: tuple) -> Tuple[int, float, float]:
@@ -214,8 +204,8 @@ def _process_pixel_worker(args_tuple: tuple) -> Tuple[int, float, float]:
         patches, mlst, clst, hlst = [], [], [], []
 
         for l, ang in enumerate(angles_px):
-            col_rot = int(np.round(ang[0]))
-            row_rot = int(np.round(ang[1]))
+            col_rot = int(TRAJECTORY_ROUNDING(ang[0]))
+            row_rot = int(TRAJECTORY_ROUNDING(ang[1]))
 
             if not (0 <= row_rot < height and 0 <= col_rot < width):
                 return i, np.nan, np.nan
@@ -303,7 +293,7 @@ class PACO(PACOBase):
         Also accepts `gpu_memory_fraction` via **kwargs (forwarded to
         PACOBase.__init__, which stores it as `self.gpu_memory_fraction`) --
         the VRAM analogue of `memory_fraction`, consumed by
-        `_gpu_prefill_ring_cache`.
+        `_prefill_ring_cache`.
         """
         super().__init__(*args, **kwargs)
         if cache_memory_fraction is not None:
@@ -408,6 +398,16 @@ class PACO(PACOBase):
         T = self.num_frames
         K = self.patch_area_pixels
         bytes_per_slot = (T * K + K + K * K) * 8
+        if cache_memory_fraction is None:
+            # Pay for what lies outside the cache and the batches -- the
+            # output maps and the worker processes -- before sizing them,
+            # with fewer workers if needed, so that the run stays within its
+            # budget (PACOBase._fit_workers).
+            per_pixel = T * int(np.sum(self.psf_template_mask)) * 8 * 1.2
+            work = 8 * (2 * T * K + 3 * K * K) + per_pixel
+            cpu, budget = self._fit_workers(
+                cpu, budget, fixed_bytes=2 * npx * 8,
+                min_bytes=int(bytes_per_slot + per_pixel), work_bytes=int(work))
 
         # Populate globals BEFORE forking: each worker inherits the large,
         # static arrays (cube, psf, ...) via copy-on-write, at zero pickling
@@ -531,7 +531,7 @@ class PACO(PACOBase):
                         _G["local_cache"].clear()
                 first_ring = False
 
-                self._gpu_prefill_ring_cache(ring_phi0s, pool)
+                self._prefill_ring_cache(ring_phi0s, pool)
 
                 for j in range(0, len(ring_phi0s), pixel_batch_size):
                     sub_phi0s = ring_phi0s[j:j + pixel_batch_size]
@@ -543,7 +543,8 @@ class PACO(PACOBase):
                     ]
 
                     if pool is not None:
-                        results = pool.map(_process_pixel_worker, process_args)
+                        results = pool_map(pool, _process_pixel_worker, process_args,
+                                           chunks_per_worker=RING_CHUNKS_PER_WORKER)
                     else:
                         results = [
                             _process_pixel_worker(args)
@@ -617,49 +618,36 @@ class PACO(PACOBase):
     # GPU statistics pre-fill (per ring)
     # ------------------------------------------------------------------
 
-    def _gpu_prefill_ring_cache(self, ring_phi0s: np.ndarray, pool) -> None:
+    def _prefill_ring_cache(self, ring_phi0s: np.ndarray, pool) -> None:
         """
-        Precompute background statistics for every unique pixel this ring's
-        candidates will touch, batched on the GPU, BEFORE dispatching the
-        ring's per-candidate worker pool.
+        Compute the background statistics of every distinct pixel this
+        ring's candidates will touch (up to the cache capacity) BEFORE the
+        ring's sweep is dispatched: batched on the GPU when enabled,
+        otherwise in parallel on the worker pool, each worker writing the
+        slots it was assigned.
+
+        On the parallel CPU path this is what makes the shared cache safe:
+        the slots are written here, the parent publishes them in slot_map
+        only after pool.map has returned, and the sweep then only reads
+        them. Pixels beyond the capacity are computed, uncached, during the
+        sweep. On the serial path without GPU it is a no-op (the local
+        cache fills lazily).
 
         A ring's candidates share background pixels heavily by construction
         (see PACOCalc's docstring on radius-ring traversal), so the set of
-        *distinct* (row, col) positions any candidate in this ring will ever
-        look up is usually much smaller than
-        len(ring_phi0s) * num_frames. Computing that whole set up front with
-        one batched GPU pass (GPUStatisticsBatcher.compute_stats_streamed)
-        turns every subsequent lookup during this ring's pool.map into a
-        guaranteed cache hit.
-
-        This is a performance-only optimisation: the existing on-demand
-        _get_or_compute_stats path remains the correctness fallback for
-        anything this prefill doesn't cover (cache-capacity limit reached,
-        an edge/rounding case not swept up here, or GPU unavailable) — a bug
-        in this method can only leave work for the lazy path to redo
-        correctly, never produce a wrong (a, b).
-
-        No-op if self.use_gpu is False (GPU_AVAILABLE is folded into
-        self.use_gpu already, see PACOCalc).
+        distinct (row, col) positions any candidate in this ring will look
+        up is much smaller than len(ring_phi0s) * num_frames.
 
         Vectorised, not a per-candidate Python loop: an earlier version
         called get_rotated_pixel_coords once per candidate in a plain
         `for p0 in ring_phi0s:` loop, entirely in the parent process
-        (unparallelised). Summed over a full sweep that's one call per
-        candidate in the *whole field*, regardless of how many rings it is
-        split into or how many worker processes are available — a fixed,
-        nproc-independent cost. Measured on a 1028x1028 field: this was the
-        dominant cause of SHM_RING running 54-78% *slower* than a
-        no-ring design that has no such step, with the overhead fraction
-        *growing* with nproc (the classic signature of an unparallelised
-        serial bottleneck under Amdahl's law) rather than staying roughly
-        constant as a pure cache-reset cost would. Batching the whole
-        ring's trajectories into a handful of NumPy array ops (using the
-        same broadcasting cart_to_pol/pol_to_cart already support) turns
-        that O(ring_size) — and, cumulatively, O(field_size) — Python-level
-        call count into O(1) per ring.
+        (unparallelised). Measured on a 1028x1028 field, that serial step
+        made SHM_RING run 54-78% slower than a no-ring design, with the
+        overhead growing with nproc. Batching the whole ring's trajectories
+        into a handful of NumPy array ops makes it O(1) Python calls per
+        ring.
         """
-        if not self.use_gpu:
+        if not self.use_gpu and pool is None:
             return
 
         from vip_hci.var import cart_to_pol, pol_to_cart
@@ -684,8 +672,8 @@ class PACO(PACOBase):
         valid = (nx >= 0) & (nx < width) & (ny >= 0) & (ny < height)
         if not np.any(valid):
             return
-        rows_all = np.round(ny[valid]).astype(np.int64)
-        cols_all = np.round(nx[valid]).astype(np.int64)
+        rows_all = TRAJECTORY_ROUNDING(ny[valid]).astype(np.int64)
+        cols_all = TRAJECTORY_ROUNDING(nx[valid]).astype(np.int64)
         # Bounds-check AGAIN after rounding: a continuous coordinate in
         # [width-0.5, width) (or the [height-0.5, height) row analogue)
         # passes the continuous check above but rounds to `width`/`height`
@@ -713,19 +701,27 @@ class PACO(PACOBase):
         capacity = _G["capacity"] if pool is not None else None
         if capacity is not None and n_unique_total > capacity:
             # Cache pool is capacity-bounded (see _estimate_cache_capacity);
-            # anything beyond it is left for the lazy on-demand path, which
-            # already handles "compute but don't cache beyond capacity"
-            # correctly.
+            # pixels beyond it are computed, uncached, during the sweep.
             unique_lin = unique_lin[:capacity]
         rows_u = (unique_lin // width).astype(np.int64)
         cols_u = (unique_lin % width).astype(np.int64)
         n_unique = int(unique_lin.size)
 
+        if not self.use_gpu:
+            # Parallel CPU path: slot i <- unique pixel i. Workers write
+            # disjoint slots; slot_map is set here, after pool.map returns.
+            tasks = list(zip(range(n_unique), rows_u.tolist(), cols_u.tolist()))
+            pool_map(pool, _prefill_worker, tasks,
+                     chunks_per_worker=RING_CHUNKS_PER_WORKER)
+            _G["slot_map"][rows_u, cols_u] = np.arange(n_unique, dtype=np.int32)
+            _G["next_slot"].value = n_unique
+            with _G["total_misses"].get_lock():
+                _G["total_misses"].value += n_unique
+            return
+
         # Patch extraction stays a per-position loop (each position has a
         # distinct circular mask location, not trivially vectorisable) --
-        # but this is now bounded by the *unique* miss count for this ring,
-        # not by len(ring_phi0s) * num_frames, and was never the dominant
-        # cost (see docstring measurement).
+        # but this is bounded by the *unique* pixel count for this ring.
         patches = np.array([_g_get_patch((int(r), int(c)))
                             for r, c in zip(rows_u, cols_u)])
         flat = patches.reshape(n_unique, -1)
@@ -744,26 +740,17 @@ class PACO(PACOBase):
         m_batch, Cinv_batch = batcher.compute_stats_streamed(valid_patches)
 
         if pool is not None:
-            slot_map = _G["slot_map"]
-            next_slot = _G["next_slot"]
-            # Bulk write instead of a per-position Python loop with a
-            # per-iteration "already cached?" check: safe because this
-            # method only ever runs in the parent process, sequentially,
-            # immediately after that ring's cache reset and strictly
-            # before any worker is dispatched for this ring -- no other
-            # writer can have claimed any of these slots yet, so the
-            # check was always False in practice.
-            cur = next_slot.value
-            n_fit = max(0, min(n_valid, _G["capacity"] - cur))
-            if n_fit > 0:
-                sl = slice(cur, cur + n_fit)
-                _G["apatch_pool"][sl] = valid_patches[:n_fit]
-                _G["m_pool"][sl] = m_batch[:n_fit]
-                _G["cinv_pool"][sl] = Cinv_batch[:n_fit]
-                slot_map[rows_v[:n_fit], cols_v[:n_fit]] = np.arange(cur, cur + n_fit)
-                next_slot.value = cur + n_fit
-                with _G["total_misses"].get_lock():
-                    _G["total_misses"].value += n_fit
+            # Written by the parent, after the ring's cache reset and before
+            # any worker is dispatched for this ring.
+            n_fit = n_valid
+            sl = slice(0, n_fit)
+            _G["apatch_pool"][sl] = valid_patches
+            _G["m_pool"][sl] = m_batch
+            _G["cinv_pool"][sl] = Cinv_batch
+            _G["slot_map"][rows_v, cols_v] = np.arange(n_fit, dtype=np.int32)
+            _G["next_slot"].value = n_fit
+            with _G["total_misses"].get_lock():
+                _G["total_misses"].value += n_fit
         else:
             n_fit = n_valid
             cache = _G["local_cache"]

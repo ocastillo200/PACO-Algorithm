@@ -125,16 +125,31 @@ def test_paco_matches_serial_reference():
 
 
 def test_tiny_budget_bounds_cache_not_result():
-    # A budget too small for more than one cache slot: the cache shrinks,
-    # misses rise, and a, b are unchanged.
+    # A budget that leaves room for one cache slot once the workers are paid
+    # for: the cache shrinks, misses rise, and a, b are unchanged.
     import src.full_paco as fp
     a1, b1, big = _paco_ab(2)
-    a2, b2, small = _paco_ab(2, memory_fraction=1e-9)
+    original = fp.PACO._fit_workers
+    fp.PACO._fit_workers = lambda self, cpu, budget, **kw: (cpu, 5)
+    try:
+        a2, b2, small = _paco_ab(2, memory_fraction=1e-9)
+    finally:
+        fp.PACO._fit_workers = original
     assert fp._G["capacity"] == 1
     assert small.last_cache_stats["misses"] > big.last_cache_stats["misses"]
     _assert_same(a1, a2)
     _assert_same(b1, b2)
 
+
+
+def test_budget_too_small_for_any_process_raises_before_running():
+    # Review round 1, R16: the run does not start, rather than being killed
+    try:
+        _paco_ab(2, memory_fraction=1e-9)
+    except MemoryError as e:
+        assert "needs at least" in str(e)
+    else:
+        raise AssertionError("expected MemoryError")
 
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):

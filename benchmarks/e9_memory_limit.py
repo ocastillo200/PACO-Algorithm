@@ -13,6 +13,14 @@ is a child process whose whole process tree is sampled every 50 ms and
 killed as soon as it exceeds a limit L ("exceeded L"). This emulates a
 machine with L of RAM, safely, on Linux and macOS.
 
+With --cgroup (Linux with a user systemd session, no root needed), each run
+is instead started under a real kernel limit:
+    systemd-run --user --scope -p MemoryMax=L -p MemorySwapMax=0
+and is given no budget: our code reads the cgroup limit and sizes its
+budget from it, as it would in a container or a batch job. A run that
+exceeds L is killed by the kernel ("oom-killed"); the sampling is kept only
+to report the peak.
+
 Memory accounting:
   - Linux: sum of PSS (/proc/<pid>/smaps_rollup): pages shared between
     processes are split between them. Accurate; use this for the paper.
@@ -44,10 +52,13 @@ Usage
     python3 benchmarks/e9_memory_limit.py --cpu 8                 # sph3, L = 4,2,1,0.5 GB
     python3 benchmarks/e9_memory_limit.py --cpu 8 --limits 16 8 4 2 --synthetic 400 200
     python3 benchmarks/e9_memory_limit.py --cpu 8 --skip-vip --limits 1 0.5
+    python3 benchmarks/e9_memory_limit.py --cpu 32 --cgroup --dataset nirc2_3 \
+        --only ours_full ours_fast --limits 16 8 4 2 1
 """
 import argparse
 import csv
 import json
+import re
 import os
 import subprocess
 import sys
@@ -60,7 +71,7 @@ sys.path.insert(0, os.path.join(ROOT, "benchmarks"))
 import numpy as np
 import psutil
 
-OUT_DIR = os.path.join(ROOT, "challenge", "outputs", "e9_memory")
+OUT_DIR = os.environ.get("E9_OUT", os.path.join(ROOT, "challenge", "outputs", "e9_memory"))
 GiB = 1024 ** 3
 METHODS = ["vip_fast", "ours_full", "ours_fast"]
 LABELS = {"vip_fast": "VIP FastPACO", "ours_full": "PACO (this work)",
@@ -71,8 +82,12 @@ LABELS = {"vip_fast": "VIP FastPACO", "ours_full": "PACO (this work)",
 # Data
 # ---------------------------------------------------------------------------
 
-def load_data(synthetic):
+def load_data(synthetic, dataset=None):
     """(cube, pa, psf, fwhm, pxscale, name)."""
+    if dataset:
+        from round3_experiments import load
+        cube, pa, psf, fwhm, pxs, _ = load(dataset, None)
+        return cube, pa, psf, fwhm, pxs, dataset
     if synthetic:
         from _common import make_synthetic_dataset
         size, T = synthetic
@@ -87,9 +102,10 @@ def load_data(synthetic):
 def full_field_stats_bytes(cube, fwhm):
     """HW(TK + K^2 + K) x 8: the patches, inverse covariances and means of
     every pixel, which VIP's compute_statistics holds at once."""
-    from src.utils import create_boolean_circular_mask
     T, H, W = cube.shape
-    K = int(create_boolean_circular_mask((H, W), radius=int(2 * fwhm) // 2).sum())
+    w = int(2 * fwhm)  # the patch PACO extracts: a circle cut by a w x w box
+    y, x = np.mgrid[:w, :w]
+    K = int((np.hypot(y - w // 2, x - w // 2) <= w // 2).sum())
     return H * W * (T * K + K * K + K) * 8, K
 
 
@@ -98,7 +114,7 @@ def full_field_stats_bytes(cube, fwhm):
 # ---------------------------------------------------------------------------
 
 def worker(args):
-    cube, pa, psf, fwhm, pxs, _ = load_data(args.synthetic)
+    cube, pa, psf, fwhm, pxs, _ = load_data(args.synthetic, args.dataset)
     if args.method == "vip_fast":
         from vip_hci.invprob.paco import FastPACO as VIP_FastPACO
         obj = VIP_FastPACO(cube, pa, psf, fwhm=fwhm, pixscale=1.0, verbose=False)
@@ -121,6 +137,16 @@ def worker(args):
     stats = getattr(obj, "last_cache_stats", None)
     if stats:
         info["hit_rate"] = stats.get("hit_rate")
+    uss = getattr(obj, "_worker_uss", None)
+    if uss:
+        info["worker_probe_mib"] = round(uss / 1024**2, 1)
+    if getattr(obj, "last_workers", None) is not None:
+        info["workers"] = obj.last_workers
+    # review round 1, S19: the peak that the kernel counts against the limit
+    from src.paco_base import cgroup_memory_peak
+    cg = cgroup_memory_peak()
+    if cg:
+        info["cgroup_peak_gb"] = cg / GiB
     print("E9_RESULT " + json.dumps(info), flush=True)
 
 
@@ -173,8 +199,14 @@ def run_limited(method, limit_gb, budget_gb, args, out_npy):
         cmd += ["--budget-gb", str(budget_gb)]
     if args.synthetic:
         cmd += ["--synthetic", *map(str, args.synthetic)]
+    if args.dataset:
+        cmd += ["--dataset", args.dataset]
     use_pss = sys.platform.startswith("linux")
     limit = None if limit_gb is None else limit_gb * GiB
+    if args.cgroup and limit is not None:
+        cmd = ["systemd-run", "--user", "--scope", "--quiet",
+               "-p", f"MemoryMax={int(limit)}", "-p", "MemorySwapMax=0"] + cmd
+        limit = None  # enforced by the kernel
 
     t0 = time.perf_counter()
     child = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -200,13 +232,32 @@ def run_limited(method, limit_gb, budget_gb, args, out_npy):
     for line in output.splitlines():
         if line.startswith("E9_RESULT "):
             info = json.loads(line[len("E9_RESULT "):])
+    # review round 1, R16: a run that does not fit stops before computing
+    # ("refused"), and a run that fits with fewer workers says how many
+    workers = args.cpu
+    m = re.search(r"using (\d+) worker process", output)
+    if m:
+        workers = int(m.group(1))
+    if info.get("workers") is not None:
+        workers = info["workers"]
     if status is None:
-        status = "completed" if info and child.returncode == 0 else "failed"
-    if status == "failed":
+        if info and child.returncode == 0:
+            status = "completed"
+        elif "needs at least" in output:
+            status = "refused"
+        elif args.cgroup and (child.returncode in (-9, -15, 137, 143) or "worker process died" in output
+                              or "MemoryError" in output):
+            status = "oom-killed"
+        else:
+            status = "failed"
+    if status in ("failed", "oom-killed", "refused"):
         tail = "\n".join(output.strip().splitlines()[-5:])
-        print(f"    child failed (exit {child.returncode}):\n{tail}")
+        print(f"    child {status} (exit {child.returncode}):\n{tail}")
     return {"status": status, "peak_gb": peak / GiB, "wall_s": wall,
-            "run_s": info.get("time_s"), "hit_rate": info.get("hit_rate")}
+            "run_s": info.get("time_s"), "hit_rate": info.get("hit_rate"),
+            "workers": workers, "worker_probe_mib": info.get("worker_probe_mib"),
+            # only a run in its own scope has a cgroup of its own
+            "cgroup_peak_gb": info.get("cgroup_peak_gb") if args.cgroup else None}
 
 
 # ---------------------------------------------------------------------------
@@ -265,6 +316,9 @@ def main():
                          "(default 0.5; the rest covers interpreter, cube, workers).")
     ap.add_argument("--synthetic", type=int, nargs=2, metavar=("SIZE", "T"),
                     help="Use a synthetic SIZE x SIZE x T cube instead of sph3.")
+    ap.add_argument("--dataset", help="EIDC dataset name (e.g. nirc2_3) instead of sph3.")
+    ap.add_argument("--cgroup", action="store_true",
+                    help="Real kernel limit via systemd-run --user (Linux); no budget given.")
     ap.add_argument("--only", nargs="+", choices=METHODS, default=METHODS)
     ap.add_argument("--skip-vip", action="store_true")
     ap.add_argument("--timeout", type=float, default=0,
@@ -281,7 +335,7 @@ def main():
         return
 
     methods = [m for m in args.only if not (args.skip_vip and m == "vip_fast")]
-    cube, _pa, _psf, fwhm, _pxs, name = load_data(args.synthetic)
+    cube, _pa, _psf, fwhm, _pxs, name = load_data(args.synthetic, args.dataset)
     stats_bytes, K = full_field_stats_bytes(cube, fwhm)
     T, H, W = cube.shape
     accounting = "PSS (Linux)" if sys.platform.startswith("linux") else \
@@ -293,7 +347,7 @@ def main():
     del cube
 
     os.makedirs(OUT_DIR, exist_ok=True)
-    tag = f"{name}_cpu{args.cpu}"
+    tag = f"{name}_cpu{args.cpu}" + ("_cgroup" if args.cgroup else "")
 
     # Unconstrained reference maps for the bit-for-bit check.
     refs = {}
@@ -310,7 +364,7 @@ def main():
     rows = []
     for L in sorted(args.limits, reverse=True):
         for m in methods:
-            budget = None if m == "vip_fast" else args.budget_share * L
+            budget = None if (m == "vip_fast" or args.cgroup) else args.budget_share * L
             path = os.path.join(OUT_DIR, f"{tag}_{m}_L{L:g}.npy")
             print(f"\n[L={L:g} GB] {LABELS[m]}"
                   + (f", budget {budget:.2f} GB" if budget else "") + " ...")
@@ -327,9 +381,12 @@ def main():
                    "run_s": None if r["run_s"] is None else round(r["run_s"], 1),
                    "wall_s": round(r["wall_s"], 1),
                    "hit_rate": None if r["hit_rate"] is None else round(r["hit_rate"], 3),
+                   "workers": r["workers"], "worker_probe_mib": r["worker_probe_mib"],
+                   "cgroup_peak_gb": None if r["cgroup_peak_gb"] is None
+                   else round(r["cgroup_peak_gb"], 3),
                    "identical_to_reference": identical}
             rows.append(row)
-            print(f"    {row['status']}, peak {row['peak_gb']:.2f} GB"
+            print(f"    {row['status']}, {row['workers']} workers, peak {row['peak_gb']:.2f} GB"
                   + (f", {row['run_s']} s" if row["run_s"] is not None else "")
                   + (f", hit rate {row['hit_rate']}" if row["hit_rate"] is not None else "")
                   + (f", identical={identical}" if identical != "" else ""))

@@ -55,9 +55,23 @@ Usage
     python3 benchmarks/bench_vs_vippaco.py --nproc 1,2,4,8,16,32 --repeats 3 \
         --memory-backend pss --csv e7_vs_vip.csv
     python3 benchmarks/bench_vs_vippaco.py --nproc 8 --repeats 1   # quick check
+    python3 benchmarks/bench_vs_vippaco.py --impls vip --blas-threads 1 \
+        --nproc 1,2,4,8,16,32 --memory-backend pss --csv e7_vip_blas1.csv
+
+--blas-threads N limits BLAS/OpenMP to N threads in every process,
+including VIP's workers (ours already limit theirs to one; see
+src.paco_base.worker_init). Without it, each VIP worker starts one BLAS
+thread per core.
 """
 import os
+import sys
 import time
+
+# Must take effect before numpy loads its BLAS library.
+if "--blas-threads" in sys.argv:
+    _n = sys.argv[sys.argv.index("--blas-threads") + 1]
+    for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        os.environ[_var] = _n
 
 from _common import (make_arg_parser, make_test_positions, load_dataset_from_args,
                      print_system_info, ResultTable, parse_nproc_list,
@@ -86,6 +100,8 @@ def main():
                              "reports the median, min and max time.")
     parser.add_argument("--skip-vip", action="store_true",
                         help="Time only our two implementations.")
+    parser.add_argument("--blas-threads", type=int, default=None,
+                        help="BLAS/OpenMP threads per process (set before numpy loads).")
     parser.add_argument("--impls", default="full,fast,vip",
                         help="Comma-separated subset of full,fast,vip. Run one "
                              "implementation per invocation to measure its "

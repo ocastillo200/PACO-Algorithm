@@ -5,8 +5,8 @@ EIDC challenge's own published "pyPACO" row (Table 4 of Cantalloube et al.
 2021: sph3 F1=0.46, AUC_TPR=0.97, AUC_FDR=0.60) by running VIP's own
 FastPACO implementation (vip_hci.invprob.paco.FastPACO -- the "pyPACO"
 the challenge refers to) on the same sph3 dataset, then scoring its output
-SNR map with the exact same evaluation code (compute_binary_map, ground
-truth positions, threshold) used everywhere else in this project.
+SNR map with the evaluation code of challenge/eidc_scoring.py, used for every
+other row of the paper.
 
 Why this matters: our own Full/Fast PACO get F1=0.889 on this dataset
 (Sect. 5.1), clearly better than the EIDC-published pyPACO row (F1=0.46)
@@ -72,8 +72,10 @@ sys.path.insert(0, ROOT)
 
 import numpy as np
 from scipy.ndimage import maximum_filter, label, find_objects
-from vip_hci.metrics import compute_binary_map
 
+import json
+
+from challenge.eidc_scoring import THRESHOLD, compute_metrics_for_positions
 from challenge.sph3_data import load_sph3, compute_fwhm
 
 try:
@@ -89,20 +91,10 @@ FIG_DIR = os.path.join(ROOT, "challenge", "figures")
 PAPER_FIG_DIR = os.path.join(ROOT, "Astronomy_and_Astrophysics_Template", "figures")
 SNR_DIR = os.path.join(ROOT, "challenge", "outputs", "snr_maps")
 
-THRESHOLD = 5.0
-
-# Same 5 positions used everywhere else in this project (see
-# challenge/plot_challenge_results.py:SPH3_GROUND_TRUTH_XY for full
-# provenance/derivation notes) -- kept in sync manually since importing
-# plot_challenge_results.py directly would re-run its entire figure
-# pipeline (no __main__ guard).
-SPH3_GROUND_TRUTH_XY = [
-    (112.67, 90.22),
-    (82.70, 58.70),
-    (41.05, 86.18),
-    (55.40, 95.61),
-    (129.24, 82.90),
-]
+# Positions of the five injected companions, as for every other row
+# (challenge/eidc_truth.json).
+with open(os.path.join(ROOT, "challenge", "eidc_truth.json")) as _f:
+    SPH3_GROUND_TRUTH_XY = [tuple(p) for p in json.load(_f)["sph3"]["xy"]]
 
 # Published EIDC reference rows -- Table 4 of Cantalloube et al. 2021,
 # sph3-ONLY column (labeled "(3)" in that table), NOT the sph1+sph3 mean
@@ -116,27 +108,6 @@ SPH3_GROUND_TRUTH_XY = [
 # PAPER_PACO_SPH3 comment).
 PAPER_PACO_SPH3 = {"f1": 1.00, "auc_tpr": 0.93, "auc_fdr": 0.32}
 PAPER_PYPACO_SPH3 = {"f1": 0.83, "auc_tpr": 0.94, "auc_fdr": 0.50}
-
-
-def build_peak_map(snr, fwhm, floor=-100.0):
-    # Kept in sync with plot_challenge_results.py's build_peak_map -- see
-    # that function's docstring for why max(1, round(fwhm)) (not int(fwhm))
-    # and local-maxima restriction are needed to match the EIDC's own
-    # low-threshold scoring behavior.
-    data_max = maximum_filter(snr, size=max(1, int(round(fwhm))))
-    return np.where(snr == data_max, snr, floor)
-
-
-def circular_mask(ny, nx, r_inner, r_outer):
-    yy, xx = np.ogrid[:ny, :nx]
-    r = np.sqrt((yy - ny // 2) ** 2 + (xx - nx // 2) ** 2)
-    return (r >= r_inner) & (r <= r_outer)
-
-
-def auc(y, x):
-    if len(x) < 2:
-        return 0.0
-    return float(np.trapezoid(y, x) / (x[-1] - x[0]))
 
 
 def find_peaks(snr_map, fwhm, threshold):
@@ -173,55 +144,6 @@ def match_peaks_to_injections(peaks, injections_xy, fwhm):
             fp.append((px, py))
     missed = [inj for j, inj in enumerate(injections_left) if j not in claimed]
     return tp, fp, missed
-
-
-def compute_metrics_for_positions(snr, positions_xy, fwhm, threshold=THRESHOLD):
-    ny, nx = snr.shape
-    peak_map = build_peak_map(snr, fwhm)
-    thr_grid = np.linspace(0, 2 * threshold, 80)
-    n_inj = len(positions_xy)
-    r_inner = 2 * fwhm
-    r_outer = min(ny, nx) / 2 - 1
-    mask = circular_mask(ny, nx, r_inner, r_outer)
-    n_res = max(1, int(mask.sum() / (np.pi * (fwhm / 2) ** 2)))
-
-    tpr_arr, fdr_arr, fpr_arr = [], [], []
-    for thr in thr_grid:
-        try:
-            res = compute_binary_map(
-                peak_map, thresholds=[thr], injections=tuple(positions_xy),
-                fwhm=fwhm, npix=1, overlap_threshold=0.7,
-                max_blob_fact=2, debug=False, plot=False)
-            n_det, n_fp, _ = res
-            n_det, n_fp = n_det[0], n_fp[0]
-        except Exception:
-            n_det, n_fp = 0, 0
-        tpr_arr.append(n_det / n_inj if n_inj > 0 else 0.0)
-        fdr_arr.append(n_fp / (n_fp + n_det) if (n_fp + n_det) > 0 else 0.0)
-        fpr_arr.append(n_fp / (n_fp + n_res) if (n_fp + n_res) > 0 else 0.0)
-    tpr_arr = np.array(tpr_arr)
-    fdr_arr = np.array(fdr_arr)
-    fpr_arr = np.array(fpr_arr)
-
-    try:
-        rt = compute_binary_map(
-            peak_map, thresholds=[threshold], injections=tuple(positions_xy),
-            fwhm=fwhm, npix=1, overlap_threshold=0.7,
-            max_blob_fact=2, debug=False, plot=False)
-        nd, nfp, _ = rt
-        nd, nfp = nd[0], nfp[0]
-    except Exception:
-        nd, nfp = 0, 0
-    prec = nd / (nd + nfp) if (nd + nfp) > 0 else 0.0
-    rec = nd / n_inj if n_inj > 0 else 0.0
-    f1 = 2 * prec * rec / (prec + rec) if (prec + rec) > 0 else 0.0
-    auc_tpr = auc(tpr_arr, thr_grid)
-    auc_fdr = auc(fdr_arr, thr_grid)
-    auc_fpr = auc(fpr_arr, thr_grid)
-
-    return {"thr": thr_grid, "tpr": tpr_arr, "fdr": fdr_arr, "fpr": fpr_arr,
-            "f1": f1, "auc_tpr": auc_tpr, "auc_fdr": auc_fdr, "auc_fpr": auc_fpr,
-            "n_det": nd, "n_fp": nfp}
 
 
 def run_vip_fastpaco(cube, pa, psf, fwhm_param, pixscale_param, cpu, label_):
@@ -321,8 +243,8 @@ def main():
                 PAPER_PACO_SPH3["auc_tpr"], PAPER_PACO_SPH3["auc_fdr"], "5/5 (reported)"))
     rows.append(("pyPACO (EIDC, published)", PAPER_PYPACO_SPH3["f1"],
                 PAPER_PYPACO_SPH3["auc_tpr"], PAPER_PYPACO_SPH3["auc_fdr"], "(reported)"))
-    rows.append(("Full PACO (this work)", 0.8889, 0.8380, 0.3392, "4/5"))
-    rows.append(("Fast PACO (this work)", 0.8889, 0.8304, 0.3250, "4/5"))
+    rows.append(("Full PACO", 0.889, 0.846, 0.355, "4/5"))
+    rows.append(("Fast PACO", 0.889, 0.830, 0.325, "4/5"))
 
     for label_, (snr, eff_fwhm) in results.items():
         # Score with OUR fwhm (our_fwhm_px) for the matching/threshold
@@ -350,87 +272,67 @@ def main():
             w.writerow([name, f"{f1:.4f}", f"{at:.4f}", f"{af:.4f}", det])
     print(f"\nWrote {csv_path}")
 
-    # ---- Figure: detection maps (top) + TPR/FDR/FPR curves (bottom) for
-    # both conventions, styled like Fig. 6 -- the curve row is what lets a
-    # reader see how differently VIP FastPACO's threshold behavior looks
-    # from the challenge's own published curve shape (high TPR bought with
-    # a much larger FDR at every threshold), not just the single-threshold
-    # F1 snapshot in Table~\ref{tab:vippaco-repro}.
+    # ---- Figure (appendix): convention A only, since B gives the same map.
+    # Detection map (top) and TPR/FDR/FPR curves (bottom), styled like the
+    # sph3 figure of Sect. "EIDC challenge comparison".
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     from matplotlib.patches import Circle
     from matplotlib.lines import Line2D
 
-    fig, axes = plt.subplots(2, 2, figsize=(9.5, 9.0))
-    for col, label_ in enumerate(["A", "B"]):
-        snr, eff_fwhm = results[label_]
-        ax = axes[0, col]
-        ax.set_facecolor("black")
-        im = ax.imshow(np.nan_to_num(snr, nan=0.0), origin="lower",
-                       cmap="inferno", vmin=0, vmax=THRESHOLD,
-                       interpolation="nearest")
-        peaks = find_peaks(snr, our_fwhm_px, THRESHOLD)
-        tp, fp, missed = match_peaks_to_injections(peaks, SPH3_GROUND_TRUTH_XY, our_fwhm_px)
-        marker_r = (our_fwhm_px / 2) + 4
-        for (px, py) in tp:
-            ax.add_patch(Circle((px, py), marker_r, edgecolor="gold",
-                                facecolor="none", lw=1.8))
-        for (px, py) in fp:
-            ax.add_patch(plt.Rectangle((px - marker_r, py - marker_r),
-                                       2 * marker_r, 2 * marker_r,
-                                       edgecolor="red", facecolor="none", lw=1.8))
-        for (px, py) in missed:
-            ax.add_patch(Circle((px, py), marker_r, edgecolor="cyan",
-                                facecolor="none", lw=1.8, linestyle="--"))
-        m = compute_metrics_for_positions(snr, SPH3_GROUND_TRUTH_XY, our_fwhm_px)
-        ax.set_title(f"VIP FastPACO, convention {label_}\n"
-                     f"(effective fwhm={eff_fwhm}px) -- F1={m['f1']:.2f}",
-                     fontsize=10, color="black", pad=6)
-        ax.set_xticks([]); ax.set_yticks([])
-        for spine in ax.spines.values():
-            spine.set_edgecolor("#444444")
-        plt.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+    snr, eff_fwhm = results["A"]
+    m = compute_metrics_for_positions(snr, SPH3_GROUND_TRUTH_XY, our_fwhm_px)
+    fig, (ax, axc) = plt.subplots(2, 1, figsize=(3.6, 6.6),
+                                  gridspec_kw={"height_ratios": [1.1, 1]})
+    ax.set_facecolor("black")
+    im = ax.imshow(np.nan_to_num(snr, nan=0.0), origin="lower", cmap="inferno",
+                   vmin=0, vmax=THRESHOLD, interpolation="nearest")
+    peaks = find_peaks(snr, our_fwhm_px, THRESHOLD)
+    tp, fp, missed = match_peaks_to_injections(peaks, SPH3_GROUND_TRUTH_XY, our_fwhm_px)
+    marker_r = (our_fwhm_px / 2) + 4
+    for (px, py) in tp:
+        ax.add_patch(Circle((px, py), marker_r, edgecolor="gold", facecolor="none", lw=1.6))
+    for (px, py) in fp:
+        ax.add_patch(plt.Rectangle((px - marker_r, py - marker_r), 2 * marker_r,
+                                   2 * marker_r, edgecolor="red", facecolor="none", lw=1.6))
+    for (px, py) in missed:
+        ax.add_patch(Circle((px, py), marker_r, edgecolor="cyan", facecolor="none",
+                            lw=1.6, linestyle="--"))
+    ax.set_title(f"(a) VIP FastPACO on sph3: {m['n_det']}/5 detected, "
+                 f"{m['n_fp']} false positives", fontsize=8)
+    ax.set_xticks([]); ax.set_yticks([])
+    plt.colorbar(im, ax=ax, fraction=0.046, pad=0.04).set_label("S/N", fontsize=8)
 
-        # TPR/FDR/FPR vs threshold, matching Fig. 6's bottom-panel style.
-        axc = axes[1, col]
-        axc.fill_between(m["thr"], m["tpr"], 1.0, color="green", alpha=0.25, zorder=3)
-        axc.fill_between(m["thr"], 0.0, m["fdr"], color="red", alpha=0.20, zorder=2)
-        axc.plot(m["thr"], m["tpr"], color="green", lw=1.8, zorder=4)
-        axc.plot(m["thr"], m["fdr"], color="red", lw=1.6, zorder=3)
-        axc.plot(m["thr"], m["fpr"], color="steelblue", lw=1.2, linestyle="-.", zorder=3)
-        axc.axvline(THRESHOLD, color="black", linestyle=":", lw=1.2)
-        axc.set_xlim(0, 2 * THRESHOLD)
-        axc.set_ylim(0, 1.05)
-        axc.set_xlabel("Threshold", fontsize=9)
-        axc.set_ylabel("TPR / FDR / FPR", fontsize=9)
-        axc.set_title(f"AUC$_{{TPR}}$={m['auc_tpr']:.3f}  "
-                     f"AUC$_{{FDR}}$={m['auc_fdr']:.3f}", fontsize=9)
-        axc.tick_params(labelsize=8)
-
-    tp_proxy = Line2D([0], [0], marker='o', color='gold', linestyle='None',
-                      markerfacecolor='none', markersize=9, markeredgewidth=1.8,
-                      label='True positive')
-    fp_proxy = Line2D([0], [0], marker='s', color='red', linestyle='None',
-                      markerfacecolor='none', markersize=9, markeredgewidth=1.8,
-                      label='False positive')
-    missed_proxy = Line2D([0], [0], marker='o', color='cyan', linestyle='--',
-                          markerfacecolor='none', markersize=9, markeredgewidth=1.8,
-                          label='Missed detection')
-    tpr_proxy = Line2D([0], [0], color='green', lw=1.8, label='TPR')
-    fdr_proxy = Line2D([0], [0], color='red', lw=1.6, label='FDR')
-    fpr_proxy = Line2D([0], [0], color='steelblue', lw=1.2, linestyle='-.', label='FPR')
-    fig.legend(handles=[tp_proxy, fp_proxy, missed_proxy, tpr_proxy, fdr_proxy, fpr_proxy],
-              loc="upper center", bbox_to_anchor=(0.5, 0.03), ncol=6, fontsize=8,
-              frameon=False)
-    fig.suptitle("VIP FastPACO (\"pyPACO\") on sph3 -- exploratory reproduction "
-                "attempt of the EIDC-published baseline", fontsize=11, y=1.0)
+    axc.fill_between(m["thr"], m["tpr"], 1.0, color="green", alpha=0.25, zorder=3)
+    axc.fill_between(m["thr"], 0.0, m["fdr"], color="red", alpha=0.20, zorder=2)
+    axc.plot(m["thr"], m["tpr"], color="green", lw=1.6, zorder=4)
+    axc.plot(m["thr"], m["fdr"], color="red", lw=1.4, zorder=3)
+    axc.plot(m["thr"], m["fpr"], color="steelblue", lw=1.1, linestyle="-.", zorder=3)
+    axc.axvline(THRESHOLD, color="black", linestyle=":", lw=1.1)
+    axc.set_xlim(0, 2 * THRESHOLD)
+    axc.set_ylim(0, 1.05)
+    axc.set_xlabel("S/N threshold", fontsize=8)
+    axc.set_ylabel("TPR / FDR / FPR", fontsize=8)
+    axc.set_title(f"(b) AUC(TPR) = {m['auc_tpr']:.3f}, AUC(FDR) = {m['auc_fdr']:.3f}",
+                  fontsize=8)
+    axc.tick_params(labelsize=7)
+    # markers of panel (a) below it, in one row; curves of panel (b) in (b)
+    markers = [Line2D([0], [0], marker="o", color="gold", linestyle="None",
+                      markerfacecolor="none", markersize=7, label="Detected"),
+               Line2D([0], [0], marker="s", color="red", linestyle="None",
+                      markerfacecolor="none", markersize=7, label="False positive")]
+    ax.legend(handles=markers, loc="upper center", bbox_to_anchor=(0.5, -0.02),
+              ncol=2, fontsize=7, frameon=False)
+    curves = [Line2D([0], [0], color="green", lw=1.6, label="TPR"),
+              Line2D([0], [0], color="red", lw=1.4, label="FDR"),
+              Line2D([0], [0], color="steelblue", lw=1.1, linestyle="-.", label="FPR")]
+    axc.legend(handles=curves, loc="center right", fontsize=7, frameon=False)
     fig.tight_layout()
     for d in (FIG_DIR, PAPER_FIG_DIR):
         out_pdf = os.path.join(d, "fig_vippaco_sph3.pdf")
         fig.savefig(out_pdf, bbox_inches="tight")
         print(f"Wrote {out_pdf}")
-
 
 if __name__ == "__main__":
     main()

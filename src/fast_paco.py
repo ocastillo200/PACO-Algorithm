@@ -10,7 +10,7 @@ import warnings
 from typing import TYPE_CHECKING, Generator, Optional, Tuple
 
 import numpy as np
-from scipy.ndimage import map_coordinates
+from scipy.ndimage import map_coordinates, spline_filter
 from vip_hci.fm import normalize_psf
 
 from .gpu import GPU_AVAILABLE
@@ -18,7 +18,7 @@ from .gpu import GPU_AVAILABLE
 if TYPE_CHECKING:
     from .gpu import GPUStatisticsBatcher
 from .math_utils import compute_statistics_at_pixel
-from .paco_base import PACOBase, deprecated_alias, worker_init
+from .paco_base import PACOBase, deprecated_alias, pool_map, worker_init
 from .utils import create_boolean_circular_mask, extract_patch_window, get_rotated_pixel_coords
 
 # ---------------------------------------------------------------------------
@@ -66,6 +66,19 @@ def _stage1_worker(p0: tuple) -> tuple:
     return (c, d_vals)
 
 
+def _interpolate(name: str, coords: np.ndarray, order: int) -> np.ndarray:
+    """Sample a statistics map. Above order 1, map_coordinates would filter
+    the whole map at every call, so the spline coefficients are computed
+    once before the pool starts; pixels that bilinear interpolation leaves
+    undefined stay undefined."""
+    if order < 2:
+        return map_coordinates(_G[name], coords, order=order, mode='nearest')
+    values = map_coordinates(_G[name + "_spline"], coords, order=order,
+                             mode='nearest', prefilter=False)
+    values[np.isnan(map_coordinates(_G[name], coords, order=1, mode='nearest'))] = np.nan
+    return values
+
+
 def _stage2_worker(args: tuple) -> Tuple[Optional[int], float, float]:
     """Interpolate the precomputed c_map/d_map at one test pixel's trajectory."""
     i, p0, interpolation_order = args
@@ -78,16 +91,12 @@ def _stage2_worker(args: tuple) -> Tuple[Optional[int], float, float]:
             return i, np.nan, np.nan
 
         coords_spatial = np.array([angles_px[:, 1], angles_px[:, 0]])
-        c_interpolated = map_coordinates(_G["c_map"], coords_spatial,
-                                         order=interpolation_order,
-                                         mode='nearest')
+        c_interpolated = _interpolate("c_map", coords_spatial, interpolation_order)
         a_val = np.sum(c_interpolated)
 
         time_coords = np.arange(_G["num_frames"])
         coords_d = np.vstack([coords_spatial, time_coords])
-        d_interpolated = map_coordinates(_G["d_map"], coords_d,
-                                         order=interpolation_order,
-                                         mode='nearest')
+        d_interpolated = _interpolate("d_map", coords_d, interpolation_order)
         b_val = np.sum(d_interpolated)
 
         if np.isnan(a_val) or np.isnan(b_val):
@@ -106,11 +115,20 @@ class FastPACO(PACOBase):
     the statistics once over the full image in manageable batches. Stage 2
     processes each test pixel by interpolating c and d at the rotated
     positions, which avoids re-computing covariances per test point.
+
+    interpolation_order sets the order of that interpolation: 1 (bilinear,
+    the default) or 3 (cubic), which removes most of the S/N loss against
+    Full PACO for about 1.4-2 times the run time. A map must be calibrated
+    with the order it was computed with, since the null width depends on it.
     """
+
+    def __init__(self, *args, interpolation_order: int = 1, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.interpolation_order = interpolation_order
 
     def PACOCalc(self,
                  phi0s: np.ndarray,
-                 interpolation_order: int = 1,
+                 interpolation_order: Optional[int] = None,
                  cpu: int = 1,
                  use_gpu: bool = False,
                  gpu_memory_fraction: Optional[float] = None,
@@ -123,8 +141,8 @@ class FastPACO(PACOBase):
         ----------
         phi0s : np.ndarray, shape (N, 2)
             Array of (x, y) test positions.
-        interpolation_order : int
-            Spline interpolation order for map sampling (0=nearest, 1=linear).
+        interpolation_order : int, optional
+            Overrides `self.interpolation_order` for this call.
         cpu : int
             Number of CPU cores for parallel processing (patch extraction,
             when use_gpu=True; the full per-pixel statistics + c/d
@@ -152,6 +170,7 @@ class FastPACO(PACOBase):
         b : np.ndarray, shape (N,)
             Detection statistics.
         """
+        fit_budget = memory_threshold_gb is None
         if memory_threshold_gb is None:
             memory_threshold_gb = self._memory_budget_bytes() / 1024**3
         else:
@@ -162,6 +181,21 @@ class FastPACO(PACOBase):
         H, W = self.height, self.width
         a = np.zeros(npx)
         b = np.zeros(npx)
+        if interpolation_order is None:
+            interpolation_order = self.interpolation_order
+        if fit_budget:
+            # The c and d maps (and their spline coefficients for cubic
+            # interpolation), the output maps and the worker processes lie
+            # outside the batches: pay for them first, with fewer workers if
+            # needed, so that the run stays within its budget
+            # (PACOBase._fit_workers).
+            T, K = self.num_frames, self.patch_area_pixels
+            maps = H * W * (T + 1) * 8 * (2 if interpolation_order > 1 else 1)
+            per_pixel = ((K * K + T) * 8 + K * T * 8) * 1.5
+            cpu, left = self._fit_workers(
+                cpu, int(memory_threshold_gb * 1024**3), fixed_bytes=maps + 2 * npx * 8,
+                min_bytes=int(per_pixel), work_bytes=8 * (2 * T * K + 3 * K * K))
+            memory_threshold_gb = left / 1024**3
         # phi0s[:, 0] = row, phi0s[:, 1] = col — keep (row, col) order so that
         # get_patch receives (row, col) as it expects (checked against H and W).
         phi0s_yx = phi0s
@@ -223,29 +257,30 @@ class FastPACO(PACOBase):
             gpu_batcher = GPUStatisticsBatcher(
                 gpu_memory_safety_factor=effective_gpu_fraction, verbose=self.verbose)
 
+        # Each batch is written straight into the preallocated maps, so the
+        # d-map (H*W*T values, outside the budget) exists once. Collecting
+        # all batches in a list and converting it at the end held it twice.
+        self.c_map = np.empty((H, W))
+        self.d_map = np.empty((H, W, self.num_frames))
         pool1 = ctx.Pool(processes=cpu, initializer=worker_init) if cpu > 1 else None
         try:
-            all_results_unordered = []
             for i, indexed_batch in enumerate(self._batch_generator(indexed_native_phi0s, batch_size)):
                 if effective_use_gpu:
                     batch_results = self._compute_statistics_batch_gpu(
                         indexed_batch, pool1, gpu_batcher)
                 else:
                     batch_results = self._compute_statistics_batch(indexed_batch, pool1)
-                all_results_unordered.extend(batch_results)
+                rows = indexed_batch[:, 0].astype(int)
+                cols = indexed_batch[:, 1].astype(int)
+                self.c_map[rows, cols] = [res[1] for res in batch_results]
+                self.d_map[rows, cols] = [res[2] for res in batch_results]
+                del batch_results
                 if self.verbose:
                     print(f"  Statistics Calculation: Processed batch {i + 1}...")
         finally:
             if pool1 is not None:
                 pool1.close()
                 pool1.join()
-
-        all_results_ordered = sorted(all_results_unordered, key=lambda x: x[0])
-        c_vals = [res[1] for res in all_results_ordered]
-        d_vals = [res[2] for res in all_results_ordered]
-
-        self.c_map = np.array(c_vals).reshape((W, H)).T
-        self.d_map = np.array(d_vals).reshape((W, H, self.num_frames)).transpose(1, 0, 2)
 
         # --- Stage 2: per-pixel processing via map interpolation ---
         if self.verbose:
@@ -263,6 +298,11 @@ class FastPACO(PACOBase):
         _G["c_map"] = self.c_map
         _G["d_map"] = self.d_map
         _G["num_frames"] = self.num_frames
+        if interpolation_order > 1:
+            for name in ("c_map", "d_map"):
+                _G[name + "_spline"] = spline_filter(np.nan_to_num(_G[name]),
+                                                     order=interpolation_order,
+                                                     mode='nearest', output=np.float64)
 
         pool2 = ctx.Pool(processes=cpu, initializer=worker_init) if cpu > 1 else None
         try:
@@ -272,7 +312,7 @@ class FastPACO(PACOBase):
                 ]
 
                 if pool2 is not None:
-                    results = pool2.map(_stage2_worker, process_args)
+                    results = pool_map(pool2, _stage2_worker, process_args)
                 else:
                     results = [_stage2_worker(arg) for arg in process_args]
 
@@ -311,7 +351,7 @@ class FastPACO(PACOBase):
 
         tasks = [tuple(p) for p in phi0s_only]
         if pool is not None:
-            stats_results = pool.map(_stage1_worker, tasks)
+            stats_results = pool_map(pool, _stage1_worker, tasks)
         else:
             stats_results = [_stage1_worker(p0) for p0 in tasks]
 
@@ -337,7 +377,7 @@ class FastPACO(PACOBase):
 
         tasks = [(int(p[0]), int(p[1])) for p in phi0s_only]
         if pool is not None:
-            raw_patches = pool.map(_g_get_patch, tasks)
+            raw_patches = pool_map(pool, _g_get_patch, tasks)
         else:
             raw_patches = [_g_get_patch(t) for t in tasks]
 

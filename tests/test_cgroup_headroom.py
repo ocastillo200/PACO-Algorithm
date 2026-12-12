@@ -8,7 +8,7 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from src.paco_base import cgroup_memory_headroom
+from src.paco_base import cgroup_memory_headroom, cgroup_memory_peak
 
 GiB = 1024 ** 3
 
@@ -71,6 +71,19 @@ def test_usage_above_limit_gives_zero():
     _write(f"{cg}/job/memory.max", f"{1 * GiB}\n")
     _write(f"{cg}/job/memory.current", f"{2 * GiB}\n")
     assert cgroup_memory_headroom(proc, cg) == 0
+
+
+def test_peak_of_own_v2_cgroup():
+    # review round 1, S19: memory.peak of the process's own cgroup
+    proc, cg = _fake("0::/user.slice/run-r1.scope")
+    _write(f"{cg}/user.slice/run-r1.scope/memory.peak", f"{3 * GiB}\n")
+    assert cgroup_memory_peak(proc, cg) == 3 * GiB
+
+
+def test_peak_unavailable():
+    proc, cg = _fake("0::/a")          # no memory.peak file (old kernel)
+    assert cgroup_memory_peak(proc, cg) is None
+    assert cgroup_memory_peak("/nonexistent", cg) is None
 
 
 def test_no_cgroups():

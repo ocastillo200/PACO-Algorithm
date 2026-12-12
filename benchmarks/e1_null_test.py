@@ -174,12 +174,14 @@ def check_covariance(cube, fwhm, n_pixels=200, seed=0):
 # Part 2: null runs
 # ---------------------------------------------------------------------------
 
+from src.calibration import null_angles as calibration_null_angles
+
+
 def null_angles(pa, mode):
     if mode == "roll":
-        # Cyclic shift by half the sequence: same rotation amplitude and
-        # temporal order, and no source (real or injected) follows a PACO
-        # trajectory. See benchmarks/review_experiments.py for many shifts.
-        return np.roll(pa, len(pa) // 2)
+        # The construction of src.calibration: opposite angles, rolled by
+        # half the sequence, so that no source follows a PACO trajectory.
+        return calibration_null_angles(pa, len(pa) // 2)
     if mode == "reverse":
         return -pa
     if mode == "scale30":
@@ -208,8 +210,8 @@ def run_vip_fast(cube, pa, psf, fwhm, pxs, cpu):
 
 
 RUNNERS = {
-    "ours_full": ("Full PACO (this work)", run_ours_full),
-    "ours_fast": ("Fast PACO (this work)", run_ours_fast),
+    "ours_full": ("YEMS PACO", run_ours_full),
+    "ours_fast": ("YEMS Fast", run_ours_fast),
     "vip_fast": ("VIP FastPACO", run_vip_fast),
 }
 
@@ -298,7 +300,7 @@ def make_figure(results, mask, out_png):
         shown = np.where(mask, snr, np.nan)
         im = ax.imshow(shown, origin="lower", cmap="RdBu_r", vmin=-5, vmax=5,
                        interpolation="nearest")
-        ax.set_title(f"{label}\nnull S/N map", fontsize=10)
+        ax.set_title(f"({'abcdef'[col]}) {label}\nnull S/N map", fontsize=10)
         ax.set_xticks([]); ax.set_yticks([])
         plt.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
 
@@ -312,7 +314,7 @@ def make_figure(results, mask, out_png):
         axh.set_ylim(1e-6, 1)
         axh.set_xlabel("S/N")
         axh.legend(fontsize=8, loc="upper right")
-        axh.set_title(f"std={row['std']:.3f}  robust={row['robust_std']:.3f}  "
+        axh.set_title(f"({'abcdef'[len(keys) + col]}) std={row['std']:.3f}  robust={row['robust_std']:.3f}  "
                       f"KS D={row['ks_distance']:.3f}", fontsize=9)
     fig.tight_layout()
     fig.savefig(out_png, dpi=150)

@@ -138,9 +138,13 @@ def annuli(shape, fwhm):
 
 
 def patch_area(fwhm):
+    """Pixels per patch, K, with the same mask as the PACO classes: a disk of
+    radius int(2*FWHM)//2 centred on a pixel. (An earlier version cut the disk
+    in a box of side int(2*FWHM), which drops a row and column when that side
+    is even and gave K=47 and 195 instead of 49 and 197.)"""
+    from src.utils import create_boolean_circular_mask
     w = int(2 * fwhm)
-    y, x = np.mgrid[:w, :w]
-    return int((np.hypot(y - w // 2, x - w // 2) <= w // 2).sum())
+    return int(create_boolean_circular_mask((2 * w + 1, 2 * w + 1), radius=w // 2).sum())
 
 
 def robust_std(v):

@@ -14,8 +14,10 @@ dependencies = [
     "numpy>=2.0",
     "scipy",
     "psutil",
+    "threadpoolctl>=3",
     "tqdm",
-    "vip_hci>=1.6",
+    "vip_hci>=1.6,<3",
+    "astropy",
 ]
 classifiers = [
     "Programming Language :: Python :: 3",

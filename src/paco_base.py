@@ -4,6 +4,7 @@ Base PACO class shared by all algorithm variants.
 Provides cube management, patch extraction, background statistics,
 flux estimation, and the reference PACO algorithm (Algorithm 2, [FLA18]).
 """
+import math
 import multiprocessing
 import os
 import shutil
@@ -119,6 +120,25 @@ def cgroup_memory_headroom(proc_root: str = "/proc",
     return min(candidates) if candidates else None
 
 
+def cgroup_memory_peak(proc_root: str = "/proc",
+                       cgroup_root: str = "/sys/fs/cgroup") -> Optional[int]:
+    """Peak memory, in bytes, of this process's own cgroup v2 (memory.peak,
+    Linux 5.19 and later), as the kernel counts it against a memory limit:
+    every process of the cgroup, including page cache and shared memory.
+    None where it is not available."""
+    try:
+        with open(os.path.join(proc_root, "self", "cgroup")) as f:
+            for line in f.read().splitlines():
+                parts = line.split(":", 2)
+                if len(parts) == 3 and parts[1] == "":
+                    v = _read_int(os.path.join(cgroup_root, parts[2].strip("/"),
+                                               "memory.peak"))
+                    return v
+    except OSError:
+        return None
+    return None
+
+
 def worker_init() -> None:
     """Pool initializer: one BLAS thread per worker process. The workers
     already occupy the cores; with OpenBLAS's default of one thread per
@@ -126,9 +146,37 @@ def worker_init() -> None:
     by a factor of nproc and stall the run."""
     try:
         from threadpoolctl import threadpool_limits
-        threadpool_limits(limits=1)
     except ImportError:
-        pass
+        warnings.warn("threadpoolctl is not installed: BLAS threads per worker are "
+                      "not limited and may oversubscribe the machine",
+                      RuntimeWarning, stacklevel=2)
+        return
+    threadpool_limits(limits=1)
+
+
+def pool_map(pool, fn, tasks: list, chunks_per_worker: Optional[int] = None) -> list:
+    """pool.map that raises instead of hanging when a worker dies.
+
+    chunks_per_worker sets how finely the tasks are split; the default is
+    pool.map's own, 4 per worker. Every map waits for its slowest chunk, which
+    is negligible for one long map but not for the two maps of every ring.
+
+    multiprocessing.Pool replaces a worker killed by a signal (e.g. by the
+    OOM killer under a memory limit) but never returns the tasks it held,
+    so a plain pool.map waits forever. A change in the set of worker
+    processes while the map is running means a worker died."""
+    pids = sorted(p.pid for p in pool._pool)
+    size = None
+    if chunks_per_worker is not None:
+        size = max(1, math.ceil(len(tasks) / (chunks_per_worker * len(pids))))
+    result = pool.map_async(fn, tasks, chunksize=size)
+    while not result.ready():
+        result.wait(1.0)
+        if not result.ready() and sorted(p.pid for p in pool._pool) != pids:
+            pool.terminate()
+            raise RuntimeError("a worker process died (killed by the OOM killer or a "
+                               "signal?); lower memory_fraction or the number of workers")
+    return result.get()
 
 
 def shm_headroom(path: str = "/dev/shm") -> Optional[int]:
@@ -144,6 +192,39 @@ def shm_headroom(path: str = "/dev/shm") -> Optional[int]:
         return shutil.disk_usage(path).free
     except OSError:
         return None
+
+
+# Memory of one worker process that the run's budget must cover (review
+# round 1, R16). Each worker is a forked copy of the parent: its pages are
+# shared until written, and Python's reference counting writes many of them,
+# so a worker's private memory grows towards a fixed cost per process. It is
+# measured once per object by forking a probe (see _probe_worker), multiplied
+# by WORKER_MARGIN, and never taken below WORKER_FLOOR_BYTES. A first version
+# also ran a full garbage collection in the probe, which writes to every
+# object the child inherits and so measured the whole interpreter heap: on
+# the server it planned about 100 MiB per worker, against 15-25 MiB that the
+# workers of earlier runs used, and starved the cache (review round 1).
+# Without it the probe measures about 26 MiB per worker on the server, but a
+# worker's share of a cgroup's memory was about 40-45 MiB (runs with 32
+# workers under 2 and 1 GiB): a margin of 1.2 let the 1 GiB run be killed.
+WORKER_MARGIN = 1.75
+WORKER_FLOOR_BYTES = 16 * 1024**2
+
+
+def _probe_worker(conn, T: int, K: int) -> None:
+    """Forked child: do the linear algebra of one pixel's statistics, as a
+    worker does, and report the child's unique set size (memory no other
+    process shares)."""
+    try:
+        x = np.ones((T, K))
+        c = x.T @ x + np.eye(K)
+        np.linalg.inv(c)
+        del x, c
+        conn.send(int(psutil.Process().memory_full_info().uss))
+    except Exception:  # pragma: no cover - platform without USS
+        conn.send(None)
+    finally:
+        conn.close()
 
 
 def deprecated_alias(cls, old_name):
@@ -182,6 +263,7 @@ class PACOBase:
                  flux_normalized: float = 1.0,
                  gpu_memory_fraction: float = 0.8,
                  memory_fraction: float = 0.8,
+                 memory_limit: Optional[float] = None,
                  verbose: bool = False) -> None:
         """
         Parameters
@@ -227,6 +309,16 @@ class PACOBase:
             batches) is sized from it, so the field size changes the run
             time, not whether the run fits. Lower it on a machine shared
             with other jobs. Must be in (0, 1].
+        memory_limit : float, optional
+            Total memory, in GiB, that the run may use, including the cube
+            already loaded, the output maps, and every worker process. The
+            run never plans to exceed it: the number of worker processes is
+            lowered if their fixed memory would leave too little for the
+            statistics, and a MemoryError is raised before any computation
+            if even one process cannot fit. When it is not given, the limit
+            is the memory available when the run starts (or the cgroup
+            limit of a container or batch job, whichever is smaller).
+            `memory_fraction` applies within it.
         verbose : bool
             Print progress information.
         """
@@ -260,6 +352,10 @@ class PACOBase:
         if not 0.0 < memory_fraction <= 1.0:
             raise ValueError(f"memory_fraction must be in (0, 1], got {memory_fraction}")
         self.memory_fraction = memory_fraction
+        if memory_limit is not None and memory_limit <= 0:
+            raise ValueError(f"memory_limit must be positive (GiB), got {memory_limit}")
+        self.memory_limit = memory_limit
+        self._worker_uss = None
 
         mask = create_boolean_circular_mask(self.cube[0].shape,
                                             radius=self.patch_width // 2)
@@ -297,11 +393,74 @@ class PACOBase:
         source = "host"
         if headroom is not None and headroom < available:
             available, source = headroom, "cgroup limit"
+        limit = getattr(self, "memory_limit", None)
+        if limit is not None:
+            # the process itself (interpreter, cube, ...) counts against it
+            left = int(limit * 1024**3) - psutil.Process().memory_info().rss
+            if left < available:
+                available, source = max(left, 0), f"memory_limit={limit:g} GiB"
         budget = int(available * self.memory_fraction)
         if self.verbose:
             print(f"RAM budget: {budget / 1024**3:.2f} GiB "
                   f"({self.memory_fraction:.0%} of available, {source})")
         return budget
+
+    def _worker_bytes(self, work_bytes: int) -> int:
+        """Planned memory of one worker process: its measured fixed cost
+        (see _probe_worker), with WORKER_MARGIN, plus `work_bytes` for the
+        arrays of the task it is computing."""
+        if self._worker_uss is None:
+            uss = None
+            try:
+                ctx = multiprocessing.get_context("fork")
+                parent, child = ctx.Pipe(duplex=False)
+                p = ctx.Process(target=_probe_worker,
+                                args=(child, self.num_frames, self.patch_area_pixels))
+                p.start()
+                child.close()
+                if parent.poll(60):
+                    uss = parent.recv()
+                p.join(5)
+            except (ValueError, OSError, EOFError):  # no fork (Windows)
+                uss = None
+            self._worker_uss = max(uss or 0, WORKER_FLOOR_BYTES)
+        return int(self._worker_uss * WORKER_MARGIN) + int(work_bytes)
+
+    def _fit_workers(self, cpu: int, budget: int, fixed_bytes: int,
+                     min_bytes: int, work_bytes: int) -> Tuple[int, int]:
+        """
+        Number of worker processes, and what is left of `budget` for the
+        statistics and batches, once `fixed_bytes` (arrays outside the
+        budget, e.g. output maps) and the workers themselves are paid for.
+
+        Workers are removed one at a time while the remainder would be
+        below `min_bytes`, the least the computation needs; with one
+        process the run is serial. A MemoryError is raised, before any
+        computation, if even the serial run does not fit.
+        """
+        left = int(budget) - int(fixed_bytes)
+        n = max(1, int(cpu))
+        if n > 1:
+            per = self._worker_bytes(work_bytes)
+            while n > 1 and left - n * per < min_bytes:
+                n -= 1
+            if n > 1:
+                left -= n * per
+        if n == 1:
+            left -= int(work_bytes)
+        if left < min_bytes:
+            need = (int(fixed_bytes) + int(work_bytes) + int(min_bytes)) / 1024**3
+            raise MemoryError(
+                f"the run needs at least {need:.2f} GiB beyond the cube, but its "
+                f"budget is {budget / 1024**3:.2f} GiB; raise memory_limit or "
+                f"memory_fraction, or use a machine with more memory")
+        self.last_workers = n
+        if n < cpu:
+            warnings.warn(f"memory budget of {budget / 1024**3:.2f} GiB: using {n} "
+                          f"worker process{'es' if n > 1 else ''} instead of {cpu}, "
+                          f"so that the run stays within it",
+                          RuntimeWarning, stacklevel=3)
+        return n, left
 
     # ------------------------------------------------------------------
     # Data accessors
@@ -660,7 +819,7 @@ class PACOBase:
 
         ctx = multiprocessing.get_context("fork")
         with ctx.Pool(processes=cpu, initializer=worker_init) as pool:
-            results = pool.map(_stats_worker, [tuple(p0) for p0 in phi0s])
+            results = pool_map(pool, _stats_worker, [tuple(p0) for p0 in phi0s])
 
         if self.verbose:
             print(f"Statistics computation took {time.time() - start:.2f} seconds")
@@ -754,8 +913,8 @@ class PACOBase:
             _G["patch_area"] = self.patch_area_pixels
             ctx = multiprocessing.get_context("fork")
             with ctx.Pool(processes=cpu, initializer=worker_init) as pool:
-                raw_patches = pool.map(
-                    _g_get_patch, [(int(p0[0]), int(p0[1])) for p0 in phi0s])
+                raw_patches = pool_map(
+                    pool, _g_get_patch, [(int(p0[0]), int(p0[1])) for p0 in phi0s])
         else:
             raw_patches = [self.get_patch(p0) for p0 in phi0s]
 

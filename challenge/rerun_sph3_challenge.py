@@ -2,7 +2,7 @@
 """
 Full and Fast PACO S/N maps of the EIDC sph3 dataset (sphere_irdis,
 idx=3), computed with the released classes (src.full_paco.PACO and
-src.fast_paco.FastPACO), for Sect. 5.3 and Table 6 of the paper; plotted
+src.fast_paco.FastPACO), for the EIDC comparison of the paper; plotted
 by plot_challenge_results.py.
 
 Writes challenge/outputs/snr_maps/sphere_irdis_3_{full,fast}_snr.npy
